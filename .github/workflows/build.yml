@@ -6,18 +6,20 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
-    - uses: DoozyX/clang-format-lint-action@v0.13
+    - uses: actions/checkout@v7
+    - uses: DoozyX/clang-format-lint-action@v0.20
       with: {style: Google, exclude: ./khash.h}
   build:
     strategy:
+      fail-fast: false # a stuck macos job shall not cancel the others
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
         cc: [ gcc, clang ]
+        exclude: [ {os: macos-latest, cc: gcc} ] # gcc is clang on macos
     needs: check
     runs-on: ${{matrix.os}}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - if: startswith(matrix.os, 'windows-') == false
         run: make test CC="${{matrix.cc}}"
       - if: ${{ startswith(matrix.os, 'windows-') && matrix.cc == 'gcc'}}
@@ -26,29 +28,58 @@ jobs:
         run: make CC="${{matrix.cc}}" && mv vcd     vcd-${{matrix.os}}-${{matrix.cc}}.exe
       - if: startswith(matrix.os, 'windows-') == false
         run: make CC="${{matrix.cc}}" && mv vcd     vcd-${{matrix.os}}-${{matrix.cc}}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vcd-${{matrix.os}}-${{matrix.cc}}
           path: vcd-${{matrix.os}}-${{matrix.cc}}*
-  release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: build
-    runs-on: ubuntu-latest
+  build-ports:
+    strategy:
+      fail-fast: false # a stuck macos job shall not cancel the others
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        lang: [ rs, zig ]
+    needs: check
+    runs-on: ${{matrix.os}}
+    defaults:
+      run: {shell: bash}
+    env:
+      NAME: vcd-${{matrix.lang}}
+      EXT: ${{ startswith(matrix.os, 'windows-') && '.exe' || '' }}
     steps:
+      - run: git config --global core.autocrlf false # keep samples/ and tests/ unchanged on windows
+      - uses: actions/checkout@v7
+      - if: matrix.lang == 'zig'
+        uses: mlugg/setup-zig@v2
+        with: {version: 0.16.0}
+      - run: make test TARGET="$NAME$EXT"
+      - run: mv "$NAME$EXT" "$NAME-${{matrix.os}}$EXT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vcd-${{matrix.lang}}-${{matrix.os}}
+          path: vcd-${{matrix.lang}}-${{matrix.os}}*
+  release:
+    # run even if some builds failed: the first steps check what is missing
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    needs: [ build, build-ports ]
+    runs-on: ubuntu-latest
+    permissions: {contents: write} # create the tag and the release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifact
+          merge-multiple: true
+      - name: require all linux and windows binaries (macos runners are often unavailable)
+        run: ls artifact/vcd-{ubuntu-latest-{gcc,clang},windows-latest-{gcc,clang}.exe,{rs,zig}-ubuntu-latest,{rs,zig}-windows-latest.exe}
       - id: date
-        run: echo "::set-output name=yymmdd::$(date +%y%m%d)"
-      - uses: actions/checkout@v2
-      - uses: mathieudutour/github-tag-action@v6.0
+        run: echo "yymmdd=$(date +%y%m%d)" >> "$GITHUB_OUTPUT"
+      - uses: mathieudutour/github-tag-action@v7
         with:
           custom_tag: ${{ steps.date.outputs.yymmdd }}
           tag_prefix: ''
           github_token: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true # tag exist
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifact
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v1
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.date.outputs.yymmdd }}
           files: artifact/*

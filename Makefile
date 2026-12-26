@@ -1,6 +1,6 @@
 TARGET?=vcd
 all: $(TARGET)
-vcd-rs  vcd-rs.exe:  vcd.rs;  rustc -O -C lto -C panic=abort -C strip=symbols $< -o $@
+vcd-rs  vcd-rs.exe:  vcd.rs build.rs Cargo.toml Cargo.lock; cargo build --release --locked --target-dir target && cp target/release/$@ $@
 vcd-zig vcd-zig.exe: vcd.zig; zig build-exe $< -O ReleaseSmall -mcpu=baseline -femit-bin=$@
 install: $(TARGET); install -v -D $< $(DESTDIR)/usr/bin/$<
 clean: ; $(RM) $(TARGET)

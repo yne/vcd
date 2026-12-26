@@ -20,8 +20,10 @@ jobs:
     runs-on: ${{matrix.os}}
     steps:
       - uses: actions/checkout@v7
-      - if: startswith(matrix.os, 'windows-') == false
+      - if: startswith(matrix.os, 'macos-')
         run: make test CC="${{matrix.cc}}"
+      - if: startswith(matrix.os, 'ubuntu-') # static binary, using the musl compilers from alpine (clang need the gcc libs)
+        run: docker run -v "$PWD:/vcd" -w /vcd alpine:3 sh -c 'apk add -q make gcc clang musl-dev && make test CC=${{matrix.cc}} LDFLAGS="-static -s"'
       - if: ${{ startswith(matrix.os, 'windows-') && matrix.cc == 'gcc'}}
         run: make CC="${{matrix.cc}}" && mv vcd.exe vcd-${{matrix.os}}-${{matrix.cc}}.exe
       - if: ${{ startswith(matrix.os, 'windows-') && matrix.cc == 'clang'}}

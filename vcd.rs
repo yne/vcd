@@ -1,22 +1,315 @@
 //! vcd: VCD (stdin) -> ASCII waveform YAML (stdout).
-//! Rust port of vcd.c, std only.  Build: rustc -O vcd.rs   (Rust >= 1.65)
+//! Rust port of vcd.c.  Build: cargo build --release   (Rust >= 1.78)
 //! Usage: vcd < in.vcd > out.ascii
 //! Env: LOW RAISE HIGH DROWN STX ETX SKIP (same as the C version)
+//!
+//! Only need core and alloc. The system access is in `sys`: raw syscalls (rustix, no libc)
+//! on x86_64 Linux, std on the other systems.
+#![cfg_attr(nolibc, no_std, no_main)]
 
-use std::collections::HashMap;
-use std::env;
-use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{self, BufWriter, Read, Write};
-use std::process;
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::{format, vec};
+use core::fmt::{self, Write};
 
 const SFL: usize = 127; // scanf token limit
 const ITV_TIME: usize = 10; // sample interval to display timestamp
 const VALUES: &[u8] = b"0123456789zZxXbU-"; // allowed bus values/types
 
-fn die(msg: &str) -> ! {
-    eprintln!("Fatal error. Send the VCD on https://github.com/yne/vcd/issues\nReason: {msg}");
-    process::exit(1);
+fn die(msg: impl fmt::Display) -> ! {
+    let _ = writeln!(Err, "Fatal error. Send the VCD on https://github.com/yne/vcd/issues\nReason: {msg}");
+    sys::exit(1)
 }
+
+/// unbuffered stderr
+struct Err;
+impl Write for Err {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        sys::eprint(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// buffered stdout
+struct Out(Vec<u8>);
+impl Out {
+    fn put(&mut self, b: &[u8]) {
+        if self.0.len() + b.len() > self.0.capacity() {
+            self.flush();
+        }
+        self.0.extend_from_slice(b);
+    }
+    fn flush(&mut self) {
+        sys::print(&self.0);
+        self.0.clear();
+    }
+}
+impl Write for Out {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.put(s.as_bytes());
+        Ok(())
+    }
+}
+
+/* ---------- system: std ---------- */
+
+#[cfg(not(nolibc))]
+mod sys {
+    use std::io::{stderr, stdin, stdout, ErrorKind, Read, Write};
+
+    pub use std::process::exit;
+
+    /// 0 at the end of the stream (or on error)
+    pub fn read(buf: &mut [u8]) -> usize {
+        loop {
+            match stdin().lock().read(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                r => return r.unwrap_or(0),
+            }
+        }
+    }
+    pub fn print(b: &[u8]) {
+        let mut out = stdout().lock();
+        if let Err(e) = out.write_all(b).and_then(|_| out.flush()) {
+            exit((e.kind() != ErrorKind::BrokenPipe) as i32);
+        }
+    }
+    pub fn eprint(b: &[u8]) {
+        let _ = stderr().write_all(b);
+    }
+    pub fn env(key: &str) -> Option<String> {
+        std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+    }
+}
+#[cfg(not(nolibc))]
+fn main() {
+    run();
+}
+
+/* ---------- system: raw syscalls ---------- */
+
+#[cfg(nolibc)]
+mod sys {
+    use alloc::string::String;
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::arch::{asm, global_asm};
+    use core::cell::UnsafeCell;
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr::null_mut;
+    use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
+    use rustix::fd::BorrowedFd;
+    use rustix::io::Errno;
+    use rustix::mm::{mmap_anonymous, mremap, munmap, MapFlags, MremapFlags, ProtFlags};
+    use rustix::stdio;
+
+    // SAFETY (stdio): nothing close them
+    pub fn read(buf: &mut [u8]) -> usize {
+        rustix::io::retry_on_intr(|| rustix::io::read(unsafe { stdio::stdin() }, &mut *buf)).unwrap_or(0)
+    }
+    pub fn print(b: &[u8]) {
+        if let Err(e) = write_all(unsafe { stdio::stdout() }, b) {
+            exit((e != Errno::PIPE) as i32);
+        }
+    }
+    pub fn eprint(b: &[u8]) {
+        let _ = write_all(unsafe { stdio::stderr() }, b);
+    }
+    fn write_all(fd: BorrowedFd, mut b: &[u8]) -> Result<(), Errno> {
+        while !b.is_empty() {
+            b = &b[rustix::io::retry_on_intr(|| rustix::io::write(fd, b))?..];
+        }
+        Ok(())
+    }
+
+    pub fn exit(code: i32) -> ! {
+        // exit_group, not exposed by rustix
+        unsafe { asm!("syscall", in("eax") 231, in("edi") code, options(noreturn, nostack)) }
+    }
+
+    // the kernel start the process with: argc, argv[argc], NULL, envp[], NULL
+    global_asm!(".globl _start", "_start:", "xor ebp, ebp", "mov rdi, rsp", "call {}", "ud2", sym start);
+    static ENVP: AtomicPtr<*const u8> = AtomicPtr::new(null_mut());
+
+    unsafe extern "C" fn start(sp: *mut usize) -> ! {
+        ENVP.store(sp.add(*sp + 2).cast(), Relaxed);
+        crate::run();
+        exit(0)
+    }
+    pub fn env(key: &str) -> Option<String> {
+        let mut p = ENVP.load(Relaxed);
+        loop {
+            let var = unsafe { *p };
+            if var.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            // volatile: else it can be compiled to a strlen() call
+            while unsafe { var.add(len).read_volatile() } != 0 {
+                len += 1;
+            }
+            let var = unsafe { core::slice::from_raw_parts(var, len) };
+            if let Some(v) = var.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b"=")) {
+                return Some(String::from_utf8_lossy(v).into_owned());
+            }
+            p = unsafe { p.add(1) };
+        }
+    }
+
+    #[panic_handler]
+    fn panic(info: &core::panic::PanicInfo) -> ! {
+        crate::die(info)
+    }
+
+    /// Blocks of 2^n bytes, recycled by size. The big ones have their own mapping.
+    struct Alloc(UnsafeCell<State>);
+    struct State {
+        free: [*mut u8; BIG.trailing_zeros() as usize], // [n] = last freed block of 2^n bytes
+        chunk: *mut u8,                                 // where new small blocks are taken
+        left: usize,
+    }
+    const BIG: usize = 1 << 16;
+    const CHUNK: usize = 1 << 20;
+    const PAGE: usize = 1 << 12;
+
+    #[global_allocator]
+    static ALLOC: Alloc = Alloc(UnsafeCell::new(State { free: [null_mut(); 16], chunk: null_mut(), left: 0 }));
+    unsafe impl Sync for Alloc {} // there is only one thread
+
+    fn block_size(l: Layout) -> usize {
+        l.size().max(l.align()).max(16).next_power_of_two()
+    }
+    unsafe fn map(size: usize) -> *mut u8 {
+        let prot = ProtFlags::READ | ProtFlags::WRITE;
+        mmap_anonymous(null_mut(), size, prot, MapFlags::PRIVATE).map_or(null_mut(), |p| p.cast())
+    }
+    unsafe impl GlobalAlloc for Alloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let size = block_size(l);
+            if l.align() > PAGE {
+                return null_mut();
+            }
+            if size >= BIG {
+                return map(size);
+            }
+            let s = &mut *self.0.get();
+            let free = &mut s.free[size.trailing_zeros() as usize];
+            if !free.is_null() {
+                let p = *free;
+                *free = *p.cast(); // a free block start with the address of the next one
+                return p;
+            }
+            let pad = s.chunk.align_offset(l.align().max(16));
+            if s.left < pad + size {
+                let chunk = map(CHUNK);
+                if chunk.is_null() {
+                    return chunk;
+                }
+                s.chunk = chunk.add(size);
+                s.left = CHUNK - size;
+                return chunk;
+            }
+            let p = s.chunk.add(pad);
+            s.chunk = p.add(size);
+            s.left -= pad + size;
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            let size = block_size(l);
+            if size >= BIG {
+                let _ = munmap(p.cast(), size);
+                return;
+            }
+            let free = &mut (*self.0.get()).free[size.trailing_zeros() as usize];
+            *p.cast() = *free;
+            *free = p;
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+            let new_l = Layout::from_size_align_unchecked(new_size, l.align());
+            let (old, new) = (block_size(l), block_size(new_l));
+            if old == new {
+                return p;
+            }
+            if old >= BIG && new >= BIG {
+                return mremap(p.cast(), old, new, MremapFlags::MAYMOVE).map_or(null_mut(), |p| p.cast());
+            }
+            let q = self.alloc(new_l);
+            if !q.is_null() {
+                q.copy_from_nonoverlapping(p, l.size().min(new_size));
+                self.dealloc(p, l);
+            }
+            q
+        }
+    }
+
+    // referenced by the prebuilt alloc crate, but never called: panic() exit without unwinding
+    #[no_mangle]
+    extern "C" fn rust_eh_personality() {}
+    #[no_mangle]
+    extern "C" fn _Unwind_Resume() -> ! {
+        exit(1)
+    }
+
+    // the compiler generate calls to these libc functions
+    #[no_mangle]
+    unsafe extern "C" fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
+        // "rep movsb" is slow to start: copy the small sizes with 2 (overlapping) moves
+        macro_rules! copy2 {
+            ($t:ty) => {{
+                let (d, s, last) = (d.cast::<u8>(), s.cast::<u8>(), n - size_of::<$t>());
+                let (x, y) = (s.cast::<$t>().read_unaligned(), s.add(last).cast::<$t>().read_unaligned());
+                d.cast::<$t>().write_unaligned(x);
+                d.add(last).cast::<$t>().write_unaligned(y);
+                return d.cast();
+            }};
+        }
+        match n {
+            0 => return d,
+            1 => copy2!(u8),
+            2..=3 => copy2!(u16),
+            4..=7 => copy2!(u32),
+            8..=16 => copy2!(u64),
+            _ => {}
+        }
+        asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _, inout("rsi") s => _, options(nostack, preserves_flags));
+        d
+    }
+    #[no_mangle]
+    unsafe extern "C" fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
+        if (d as usize).wrapping_sub(s as usize) >= n {
+            return memcpy(d, s, n);
+        }
+        // d overlap the end of s: copy backward
+        let (d_last, s_last) = (d.wrapping_add(n).wrapping_sub(1), s.wrapping_add(n).wrapping_sub(1));
+        asm!("std", "rep movsb", "cld", inout("rcx") n => _, inout("rdi") d_last => _, inout("rsi") s_last => _, options(nostack));
+        d
+    }
+    #[no_mangle]
+    unsafe extern "C" fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void {
+        asm!("rep stosb", inout("rcx") n => _, inout("rdi") d => _, in("al") c as u8, options(nostack, preserves_flags));
+        d
+    }
+    #[no_mangle]
+    unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+        let (a, b): (*const u8, *const u8) = (a.cast(), b.cast());
+        for i in 0..n {
+            let (x, y) = (*a.add(i), *b.add(i));
+            if x != y {
+                return x as i32 - y as i32;
+            }
+        }
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+        memcmp(a, b, n)
+    }
+}
+
+/* ---------- helpers ---------- */
 
 // C isspace() in the "C" locale (note: u8::is_ascii_whitespace misses \v)
 fn is_space(b: u8) -> bool {
@@ -52,7 +345,7 @@ fn chan_id(id: &[u8], is_str: bool) -> u64 {
         atoi(&id[1..]) as u64
     } else {
         if id.len() > 9 {
-            die(&format!("channel ID too long: {}", String::from_utf8_lossy(id))); // > 64bit
+            die(format_args!("channel ID too long: {}", String::from_utf8_lossy(id))); // > 64bit
         }
         // last char is the most significant digit, +1: '!' differs from '!!'
         id.iter().rev().fold(0u64, |acc, &b| {
@@ -61,47 +354,22 @@ fn chan_id(id: &[u8], is_str: bool) -> u64 {
     }
 }
 
-// Cheap hasher for integer keys (channel ids are small, dense-ish integers).
-#[derive(Default, Clone, Copy)]
-struct IdHasher(u64);
-impl Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
-type IdMap = HashMap<u64, usize, BuildHasherDefault<IdHasher>>;
-
 /* ---------- buffered byte input with scanf-like helpers ---------- */
 
-struct Input<R: Read> {
-    r: R,
-    buf: Box<[u8]>,
+struct Input {
+    buf: Vec<u8>,
     pos: usize,
     len: usize,
 }
 
-impl<R: Read> Input<R> {
-    fn new(r: R) -> Self {
-        Input { r, buf: vec![0u8; 1 << 16].into_boxed_slice(), pos: 0, len: 0 }
+impl Input {
+    fn new() -> Self {
+        Input { buf: vec![0u8; 1 << 16], pos: 0, len: 0 }
     }
     fn peek(&mut self) -> Option<u8> {
         if self.pos == self.len {
             self.pos = 0;
-            self.len = loop {
-                match self.r.read(&mut self.buf) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break 0,
-                }
-            };
+            self.len = sys::read(&mut self.buf);
         }
         if self.pos < self.len {
             Some(self.buf[self.pos])
@@ -245,9 +513,9 @@ struct Channel {
 
 struct Vcd {
     channels: Vec<Channel>, // dense storage, only declared channels
-    index: IdMap,           // channel id -> position in `channels`
+    index: BTreeMap<u64, usize>, // channel id -> position in `channels`
     scopes: Vec<Scope>,     // [0] = default
-    groups: HashMap<Vec<u8>, usize>, // scope path -> group
+    groups: BTreeMap<Vec<u8>, usize>, // scope path -> group
     scope_cur: usize,
     total: usize,
     chan_str: bool,
@@ -263,9 +531,9 @@ impl Vcd {
     fn new() -> Self {
         let mut vcd = Vcd {
             channels: Vec::new(),
-            index: IdMap::default(),
+            index: BTreeMap::new(),
             scopes: Vec::new(),
-            groups: HashMap::new(),
+            groups: BTreeMap::new(),
             scope_cur: 0,
             total: 0,
             chan_str: false,
@@ -297,7 +565,7 @@ impl Vcd {
     }
 
     /// read a $instruction and its opts if needed
-    fn instruction(&mut self, inp: &mut Input<impl Read>) {
+    fn instruction(&mut self, inp: &mut Input) {
         let token = inp.token();
         match token.as_slice() {
             b"var" => {
@@ -373,16 +641,15 @@ impl Vcd {
             }
             b"dumpvars" | b"end" => {}
             _ => {
-                let mut o = io::stdout().lock();
-                let _ = o.write_all(b"unknown token : ");
-                let _ = o.write_all(&token);
-                let _ = o.write_all(b"\n");
+                sys::print(b"unknown token : ");
+                sys::print(&token);
+                sys::print(b"\n");
             }
         }
     }
 
     /// Parse a time line (ex: '#210000000') and copy all previous samples values
-    fn timestamp(&mut self, inp: &mut Input<impl Read>) {
+    fn timestamp(&mut self, inp: &mut Input) {
         let t = self.total;
         if t > 0 {
             for ch in self.channels.iter_mut().filter(|c| c.size != 0) {
@@ -396,7 +663,7 @@ impl Vcd {
 
     /// sample line ends with the channel ID and starts either with a state or data:
     /// 1^ | Z^ | b0100 ^ | 0! 0" 1#
-    fn sample(&mut self, inp: &mut Input<impl Read>, c: u8) {
+    fn sample(&mut self, inp: &mut Input, c: u8) {
         let mut s = Sample::default();
         if c == b'b' {
             while let Some(c) = inp.bump() {
@@ -408,7 +675,7 @@ impl Vcd {
                 } else if VALUES.contains(&c) {
                     s.state = c;
                 } else {
-                    die(&format!("Unknown sample value: {}", c as char));
+                    die(format_args!("Unknown sample value: {}", c as char));
                 }
             }
         } else {
@@ -427,7 +694,7 @@ impl Vcd {
             die("sample without channel id");
         }
         let Some(&i) = self.index.get(&chan_id(&id, self.chan_str)) else {
-            die(&format!("sample for undeclared channel id: {}", String::from_utf8_lossy(&id)));
+            die(format_args!("sample for undeclared channel id: {}", String::from_utf8_lossy(&id)));
         };
         let ch = &mut self.channels[i];
         let idx = self.total - 1;
@@ -437,7 +704,7 @@ impl Vcd {
         ch.samples[idx] = s;
     }
 
-    fn parse(&mut self, inp: &mut Input<impl Read>) {
+    fn parse(&mut self, inp: &mut Input) {
         while let Some(c) = inp.bump() {
             if is_space(c) {
                 continue;
@@ -449,7 +716,7 @@ impl Vcd {
             } else if VALUES.contains(&c) {
                 self.sample(inp, c);
             } else {
-                die(&format!("unknow char : {}", c as char));
+                die(format_args!("unknow char : {}", c as char));
             }
         }
     }
@@ -468,12 +735,11 @@ struct PrintOpt {
 }
 
 /// printf("%-*s", width, bytes) (width counted in bytes, like C)
-fn left<W: Write>(out: &mut W, b: &[u8], width: usize) -> io::Result<()> {
-    out.write_all(b)?;
+fn left(out: &mut Out, b: &[u8], width: usize) {
+    out.put(b);
     for _ in b.len()..width {
-        out.write_all(b" ")?;
+        out.put(b" ");
     }
-    Ok(())
 }
 
 fn trim_zeros(s: &str) -> &str {
@@ -503,7 +769,7 @@ fn fmt_g(v: f64) -> String {
     }
 }
 
-fn print_yml<W: Write>(v: &Vcd, opt: &PrintOpt, out: &mut W) -> io::Result<()> {
+fn print_yml(v: &Vcd, opt: &PrintOpt, out: &mut Out) {
     if unilen(&opt.high) != 1 {
         die("high waveform length must be 1");
     }
@@ -523,27 +789,27 @@ fn print_yml<W: Write>(v: &Vcd, opt: &PrintOpt, out: &mut W) -> io::Result<()> {
     let total = v.total;
     let skip = opt.skip as usize;
 
-    write!(out, "global:\n  zoom: {zoom}\n  date: ")?;
-    out.write_all(&v.date)?;
-    write!(
+    let _ = write!(out, "global:\n  zoom: {zoom}\n  date: ");
+    out.put(&v.date);
+    let _ = write!(
         out,
         "\n  total: {}\n  skip: {}\n  time:\n    scale: {:.2}\n    unit: ",
         total as i32, opt.skip as i32, v.scale as f64
-    )?;
-    out.write_all(&v.unit)?;
-    out.write_all(b"\n    ")?;
-    left(out, b"line", v.ch_lim)?;
-    out.write_all(b": ")?;
-    out.write_all(&opt.start)?;
+    );
+    out.put(&v.unit);
+    out.put(b"\n    ");
+    left(out, b"line", v.ch_lim);
+    out.put(b": ");
+    out.put(&opt.start);
     let w = (ITV_TIME as i32 * zoom - 1).unsigned_abs() as usize;
     let mut smpl = opt.skip as f64;
     while smpl < total as f64 {
-        left(out, fmt_g(smpl * v.scale as f64).as_bytes(), w)?;
-        out.write_all(b" ")?;
+        left(out, fmt_g(smpl * v.scale as f64).as_bytes(), w);
+        out.put(b" ");
         smpl += ITV_TIME as f64;
     }
-    out.write_all(&opt.end)?;
-    out.write_all(b"\nchannels:\n")?;
+    out.put(&opt.end);
+    out.put(b"\nchannels:\n");
 
     // output is grouped by scope, then ordered by channel id
     let mut order: Vec<usize> = (0..v.channels.len()).filter(|&i| v.channels[i].size != 0).collect();
@@ -555,50 +821,46 @@ fn print_yml<W: Write>(v: &Vcd, opt: &PrintOpt, out: &mut W) -> io::Result<()> {
         let ch = &v.channels[i];
         // print scope (if changed)
         if last != Some(group(ch)) {
-            out.write_all(b"  ")?;
-            out.write_all(&v.scopes[ch.scope].path)?;
-            out.write_all(b":\n")?;
+            out.put(b"  ");
+            out.put(&v.scopes[ch.scope].path);
+            out.put(b":\n");
         }
         last = Some(group(ch));
 
-        out.write_all(b"    ")?;
-        left(out, &ch.name, v.ch_lim)?;
-        out.write_all(b": ")?;
-        out.write_all(&opt.start)?;
+        out.put(b"    ");
+        left(out, &ch.name, v.ch_lim);
+        out.put(b": ");
+        out.put(&opt.start);
         for i in skip..total {
             let s = ch.samples.get(i).copied().unwrap_or_default();
             let prev = ch.samples.get(i.saturating_sub(1)).copied().unwrap_or_default();
             if s.state != 0 {
                 // state data: UUUUZZZZ-
-                left(out, &[s.state], z)?;
+                left(out, &[s.state], z);
             } else if ch.size == 1 {
                 // binary wave: ▁▁╱▔▔
                 for k in 0..z {
                     if k == 0 && trans && prev.state == 0 && s.val != prev.val {
-                        out.write_all(if prev.val != 0 { opt.drown.as_slice() } else { opt.raise.as_slice() })?;
+                        out.put(if prev.val != 0 { opt.drown.as_slice() } else { opt.raise.as_slice() });
                     } else {
-                        out.write_all(if s.val != 0 { opt.high.as_slice() } else { opt.low.as_slice() })?;
+                        out.put(if s.val != 0 { opt.high.as_slice() } else { opt.low.as_slice() });
                     }
                 }
             } else {
                 // bus: show hex value
-                write!(out, "{:<w$X}", s.val, w = z)?;
+                let _ = write!(out, "{:<w$X}", s.val, w = z);
             }
         }
-        out.write_all(&opt.end)?;
-        out.write_all(b"\n")?;
+        out.put(&opt.end);
+        out.put(b"\n");
     }
-    Ok(())
 }
 
 fn env_bytes(key: &str, default: &str) -> Vec<u8> {
-    match env::var_os(key) {
-        Some(v) => v.to_string_lossy().into_owned().into_bytes(),
-        None => default.as_bytes().to_vec(),
-    }
+    sys::env(key).unwrap_or_else(|| default.to_string()).into_bytes()
 }
 
-fn main() {
+fn run() {
     let opt = PrintOpt {
         low: env_bytes("LOW", "▁"),
         raise: env_bytes("RAISE", "╱"),
@@ -610,19 +872,9 @@ fn main() {
     };
 
     let mut vcd = Vcd::new();
-    {
-        let stdin = io::stdin();
-        let mut inp = Input::new(stdin.lock());
-        vcd.parse(&mut inp);
-    }
+    vcd.parse(&mut Input::new());
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let res = print_yml(&vcd, &opt, &mut out).and_then(|_| out.flush());
-    if let Err(e) = res {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("write error: {e}");
-            process::exit(1);
-        }
-    }
+    let mut out = Out(Vec::with_capacity(1 << 16));
+    print_yml(&vcd, &opt, &mut out);
+    out.flush();
 }

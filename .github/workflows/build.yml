@@ -18,14 +18,17 @@ jobs:
     runs-on: ${{matrix.os}}
     steps:
       - uses: actions/checkout@v2
+      - if: startswith(matrix.os, 'windows-') == false
+        run: make test CC="${{matrix.cc}}"
       - if: ${{ startswith(matrix.os, 'windows-') && matrix.cc == 'gcc'}}
         run: make CC="${{matrix.cc}}" && mv vcd.exe vcd-${{matrix.os}}-${{matrix.cc}}.exe
       - if: ${{ startswith(matrix.os, 'windows-') && matrix.cc == 'clang'}}
         run: make CC="${{matrix.cc}}" && mv vcd     vcd-${{matrix.os}}-${{matrix.cc}}.exe
       - if: startswith(matrix.os, 'windows-') == false
         run: make CC="${{matrix.cc}}" && mv vcd     vcd-${{matrix.os}}-${{matrix.cc}}
-      - uses: actions/upload-artifact@v2
+      - uses: actions/upload-artifact@v4
         with:
+          name: vcd-${{matrix.os}}-${{matrix.cc}}
           path: vcd-${{matrix.os}}-${{matrix.cc}}*
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
@@ -41,7 +44,10 @@ jobs:
           tag_prefix: ''
           github_token: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true # tag exist
-      - uses: actions/download-artifact@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifact
+          merge-multiple: true
       - uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ steps.date.outputs.yymmdd }}

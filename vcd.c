@@ -80,7 +80,7 @@ void parseVcdInstruction(ParseCtx* p) {
   scanf("%" TXT(SFL) "s", token);
   if (!strcmp("var", token)) {
     Token id;
-    Channel c = {.scope = p->scope_cur, .samples = malloc(sizeof(Sample))};
+    Channel c = {.scope = p->scope_cur, .samples = calloc(1, sizeof(Sample))};
     scanf(" %*s %u %" TXT(SFL) "[^ ] %" TXT(SFL) "[^$]", &c.size, id, c.name);
     p->ch_lim = MAX(p->ch_lim, strlen(c.name));
     p->sz_lim = MAX(p->sz_lim, c.size);

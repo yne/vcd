@@ -38,28 +38,16 @@ channels:
     r_adr[1:0] : "1 1 1 1 1 1 1 1 1 2 2 2 2 3 3 3 3 0 0 1 1 2 2 3 3 3 3 3 3 3 "
 ```
 
-## Installation
+## INSTALL
 
-### From prebuilt binary
+you can install vcd from either:
 
-Manually download install a [prebuilt binary](../../releases)
+- a prebuilt [release](../../releases)
+- build it : `make && sudo make install`
+- Use packet manager (Arch: `yay -S vcd`)
 
-### From sources
 
-```bash
-make
-sudo make install
-```
-
-### From Package Manager
-
-Arch-based distribution:
-
-```bash
-yay -S vcd
-```
-
-## Usage
+## USAGE
 
 ```bash
 vcd < in.vcd            # output to screen
@@ -67,7 +55,7 @@ vcd < in.vcd > out.yml  # output to file
 vcd < in.vcd | less -S  # scrollable view
 ```
 
-## Query
+## FILTER
 
 The default `vcd` output is a valid YAML file, so you can process it with many tools like [`yq`](https://github.com/mikefarah/yq) or [`shyaml`](https://github.com/0k/shyaml)
 
@@ -79,7 +67,7 @@ vcd < samples/basic.vcd | shyaml -y get-value channels.default.e_clk
 
 ## Styling
 
-Waveform, position, color can be customized using environment variables.
+Waveform, position, and color can be customized using environment variables.
 
 ```bash
 # skip the 9 first samples

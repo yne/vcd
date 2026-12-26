@@ -8,7 +8,7 @@ jobs:
     steps:
     - uses: actions/checkout@v2
     - uses: DoozyX/clang-format-lint-action@v0.13
-      with: {style: Google}
+      with: {style: Google, exclude: ./khash.h}
   build:
     strategy:
       matrix:

@@ -5,21 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "khash.h"
+
 #define USAGE "USAGE: vcd < in.vcd > out.ascii :\n"
 #define PROLOG "Fatal error. Send the VCD on https://github.com/yne/vcd/issues"
-#define REBUILD(D) #D " reached (" VAL(D) "), rebuild with -D" #D "=...\n"
 #define die(...) exit(fprintf(stderr, PROLOG "\nReason: " __VA_ARGS__))
 
-#define SFL 127  // scanf Token limit
-#ifndef MAX_SCOPE
-#define MAX_SCOPE 32  // how many char scopes[] to allocate
-#endif
-#ifndef MAX_CHANNEL
-#define MAX_CHANNEL 400  // how many Channel to allocate 96*96 = 8836
-#endif
+#define SFL 127                     // scanf Token limit
 #define ITV_TIME 10                 // sample interval to display timestamp
 #define VALUES "0123456789zZxXbU-"  // allowed bus values/types
-#define COUNT(A) (sizeof(A) / sizeof(*A))
 #define MAX(A, B) (A > B ? A : B)
 #define VAL(A) #A
 #define TXT(A) VAL(A)
@@ -43,10 +37,15 @@ typedef struct {
   Sample* samples;
 } Channel;
 
+KHASH_MAP_INIT_INT64(chan, Channel)  // channel ID (see chanId) => Channel
+KHASH_MAP_INIT_INT(scope, char*)     // scope number => scope name
+typedef khash_t(chan) ChanMap;
+typedef khash_t(scope) ScopeMap;
+
 typedef struct {
-  Channel ch[MAX_CHANNEL];  // [0] = timestamps
-  Token scopes[MAX_SCOPE];  // [0] = default
-  unsigned total, scope_count, chan_str;
+  ChanMap* ch;
+  ScopeMap* scopes;  // [0] = default
+  unsigned total, chan_str;
   float scale;                // duration of each sample
   Token date, version, unit;  // file info
   // parsing related values
@@ -55,17 +54,48 @@ typedef struct {
 } ParseCtx;
 
 /* convert a base-94 or 'c'+num chan id (!...~) to integer */
-size_t chanId(char* str_id, unsigned isStr) {
-  size_t id = 0;
-  if (isStr) {
-    id = atoi(str_id + 1);
-  } else {
-    for (size_t i = strlen(str_id); i >= 1; i--) {
-      id = (id * 94) + str_id[i - 1] - '!';
-    }
+khint64_t chanId(char* str_id, unsigned isStr) {
+  if (isStr) return strtoull(str_id + 1, NULL, 10);
+  khint64_t id = 0;
+  if (strlen(str_id) > 9) die("channel ID too long: %s\n", str_id);  // > 64bit
+  for (size_t i = strlen(str_id); i >= 1; i--) {
+    id = (id * 94) + str_id[i - 1] - '!';
   }
-  if (id > MAX_CHANNEL) die(REBUILD(MAX_CHANNEL));
   return id;
+}
+
+/* add (or replace) a channel */
+void addChannel(ParseCtx* p, khint64_t id, Channel c) {
+  int ret;
+  khiter_t k = kh_put(chan, p->ch, id, &ret);
+  if (ret < 0) die("can't allocate channel\n");
+  kh_value(p->ch, k) = c;
+}
+
+/* add a scope and return its number */
+unsigned addScope(ParseCtx* p, char* name) {
+  int ret;
+  unsigned id = kh_size(p->scopes);
+  khiter_t k = kh_put(scope, p->scopes, id, &ret);
+  if (ret < 0) die("can't allocate scope\n");
+  kh_value(p->scopes, k) = strcpy(malloc(strlen(name) + 1), name);
+  return id;
+}
+
+int cmpId(const void* a, const void* b) {
+  khint64_t x = *(khint64_t*)a, y = *(khint64_t*)b;
+  return (x > y) - (x < y);
+}
+
+/* list every channel ID in ascending order (khash iteration is unordered) */
+khint64_t* sortedIds(ChanMap* ch) {
+  khint64_t* ids = malloc(sizeof(*ids) * (kh_size(ch) + 1));
+  size_t n = 0;
+  for (khiter_t k = kh_begin(ch); k != kh_end(ch); k++) {
+    if (kh_exist(ch, k)) ids[n++] = kh_key(ch, k);
+  }
+  qsort(ids, n, sizeof(*ids), cmpId);
+  return ids;
 }
 
 size_t unilen(char* s) {
@@ -84,13 +114,12 @@ void parseVcdInstruction(ParseCtx* p) {
     scanf(" %*s %u %" TXT(SFL) "[^ ] %" TXT(SFL) "[^$]", &c.size, id, c.name);
     p->ch_lim = MAX(p->ch_lim, strlen(c.name));
     p->sz_lim = MAX(p->sz_lim, c.size);
-    p->ch[chanId(id, p->chan_str)] = c;
+    addChannel(p, chanId(id, p->chan_str), c);
   } else if (!strcmp("scope", token)) {
-    p->scope_count++;
-    if (p->scope_count == MAX_SCOPE) die(REBUILD(MAX_SCOPE));
-    p->scope_cur = p->scope_count;
-    scanf("%*s %" TXT(SFL) "[^ $]", p->scopes[p->scope_cur]);
-    p->scope_lim = MAX(p->scope_lim, strlen(p->scopes[p->scope_cur]));
+    Token name = "";
+    scanf("%*s %" TXT(SFL) "[^ $]", name);
+    p->scope_cur = addScope(p, name);
+    p->scope_lim = MAX(p->scope_lim, strlen(name));
   } else if (!strcmp("date", token)) {
     scanf("\n%" TXT(SFL) "[^$\n]", p->date);
   } else if (!strcmp("version", token)) {
@@ -116,8 +145,9 @@ void parseVcdInstruction(ParseCtx* p) {
 void parseVcdTimestamp(ParseCtx* p) {
   // copy previous sample on every channel
   if (p->total > 0) {
-    for (Channel* ch = p->ch; ch < p->ch + COUNT(p->ch); ch++) {
-      if (!ch->size) continue;  // skip unused channels
+    for (khiter_t k = kh_begin(p->ch); k != kh_end(p->ch); k++) {
+      if (!kh_exist(p->ch, k)) continue;  // skip unused buckets
+      Channel* ch = &kh_value(p->ch, k);
       ch->samples = realloc(ch->samples, sizeof(Sample) * (p->total + 1));
       ch->samples[p->total] = ch->samples[p->total - 1];
     }
@@ -152,7 +182,9 @@ void parseVcdSample(ParseCtx* p, int c) {
   Token id_str;
   scanf("%" TXT(SFL) "[^ \n]", id_str);
   if (!p->total) return;  // ROHD define value BEFORE timestamp #0
-  p->ch[chanId(id_str, p->chan_str)].samples[p->total - 1] = s;
+  khiter_t k = kh_get(chan, p->ch, chanId(id_str, p->chan_str));
+  if (k == kh_end(p->ch)) die("undeclared channel: %s\n", id_str);
+  kh_value(p->ch, k).samples[p->total - 1] = s;
 }
 
 void parseVcd(ParseCtx* p) {
@@ -191,12 +223,18 @@ void printYml(ParseCtx* p, PrintOpt* opt) {
     printf("%-*g ", ITV_TIME * zoom - 1, smpl * p->scale);
   }
   printf("%s\nchannels:\n", opt->end);
-  for (Channel* ch = p->ch; ch - p->ch < (signed)COUNT(p->ch); ch++) {
+  khint64_t* ids = sortedIds(p->ch);
+  for (size_t i = 0; i < kh_size(p->ch); i++) {
+    Channel* ch = &kh_value(p->ch, kh_get(chan, p->ch, ids[i]));
     // skip empty ch
     if (!ch->size) continue;
-    // print scope (if changed)
-    if (ch == p->ch || ch->scope != ((ch - 1)->scope)) {
-      printf("  %s:\n", ch->scope ? p->scopes[ch->scope] : "default");
+    // print scope (if changed, a gap in the IDs count as the default scope)
+    khiter_t prev = kh_get(chan, p->ch, ids[i] - 1);
+    unsigned prev_scope =
+        prev == kh_end(p->ch) ? 0 : kh_value(p->ch, prev).scope;
+    if (!i || ch->scope != prev_scope) {
+      khiter_t scope = kh_get(scope, p->scopes, ch->scope);
+      printf("  %s:\n", kh_value(p->scopes, scope));
     }
 
     printf("    %-*s: %s", p->ch_lim, ch->name, opt->start);
@@ -218,6 +256,7 @@ void printYml(ParseCtx* p, PrintOpt* opt) {
     }
     printf("%s\n", opt->end);
   }
+  free(ids);
 }
 
 int main() {
@@ -226,7 +265,8 @@ int main() {
                   getenv("STX") ?: "\"",      getenv("ETX") ?: "\"",
                   atoi(getenv("SKIP") ?: "0")};
   // PrintOpt opt = {"_", "/", "#", "\\"} {"▁", "╱", "▔", "╲"};
-  ParseCtx ctx = {0};
+  ParseCtx ctx = {.ch = kh_init(chan), .scopes = kh_init(scope)};
+  addScope(&ctx, "default");
   parseVcd(&ctx);
   printYml(&ctx, &opt);
   return 0;
